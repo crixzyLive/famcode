@@ -351,16 +351,25 @@
 'use strict';
 
 /* ============================================================
-   CONFIG
+   STREAM URL
    ============================================================ */
-var JSON_URL  = 'https://raw.githubusercontent.com/drmlive/fancode-live-events/main/fancode.json';
-var DEFAULT_Q = '1080p';
+var DEFAULT_Q = 'Auto';
 
-/* ============================================================
-   PARAMS
-   ============================================================ */
-var sp = new URLSearchParams(location.search);
-var matchId = sp.get('id')||'';
+function getStreamUrl(){
+  var query = location.search.slice(1);
+  // Also accept ?https://cdn.example.com/live.m3u8
+  var raw = /^https?:\/\//i.test(query)
+    ? query
+    : new URLSearchParams(query).get('url');
+  if(!raw) return '';
+  try{
+    var parsed = new URL(raw);
+    if(!/^https?:$/.test(parsed.protocol) || parsed.username || parsed.password) return '';
+    return parsed.href;
+  }catch(e){return '';}
+}
+
+var streamUrl = getStreamUrl();
 
 /* ============================================================
    DOM
@@ -576,7 +585,7 @@ vid.addEventListener('progress', function(){
   pbuf.style.width=(vid.buffered.end(vid.buffered.length-1)/vid.duration*100)+'%';
 });
 vid.addEventListener('loadedmetadata', function(){
-  isLive=!isFinite(vid.duration)||vid.duration>86400;
+  isLive=shakaPlayer ? shakaPlayer.isLive() : (!isFinite(vid.duration)||vid.duration>86400);
   if(!isLive) livepill.style.display='none';
 });
 function setP(p){p=Math.max(0,Math.min(100,p));ppl.style.width=p+'%';pth.style.left=p+'%';}
@@ -595,7 +604,7 @@ document.addEventListener('touchend',   function(){if(isDragging){isDragging=fal
 var CHECK='<svg viewBox="0 0 24 24"><polyline points="4.5 12.5 9.5 17.5 19.5 6.5"/></svg>';
 
 function openQSheet(){
-  var avail=['1080p','720p','540p','480p','360p','240p'].filter(function(q){return qStreams[q];});
+  var avail=Object.keys(qStreams);
   if(!avail.length) return;
   qsList.innerHTML='';
   avail.forEach(function(q){
@@ -627,10 +636,37 @@ qcancel.addEventListener('click', closeQSheet);
 qsOv.addEventListener('click', function(e){ if(e.target===qsOv) closeQSheet(); });
 document.addEventListener('keydown', function(e){ if(e.key==='Escape') closeQSheet(); });
 
+function refreshQuality(){
+  qStreams = {};
+  currentQ = 'Auto';
+  qlbl.textContent = currentQ;
+  bq.style.display = 'none';
+  if(!shakaPlayer) return;
+  var tracks = shakaPlayer.getVariantTracks().filter(function(t){
+    return t.height > 0;
+  }).sort(function(a,b){return b.height-a.height || b.bandwidth-a.bandwidth;});
+  qStreams.Auto = true;
+  tracks.forEach(function(t){
+    var label = t.height + 'p';
+    if(!qStreams[label]) qStreams[label] = t;
+  });
+  if(Object.keys(qStreams).length > 2) bq.style.display = '';
+}
+
 function switchQ(q){
-  if(!qStreams[q]) return;
+  if(!shakaPlayer || !qStreams[q]) return;
+  if(q === 'Auto'){
+    shakaPlayer.configure({abr:{enabled:true}});
+  }else{
+    var target = qStreams[q];
+    var active = shakaPlayer.getVariantTracks().find(function(t){return t.active;});
+    var matching = shakaPlayer.getVariantTracks().filter(function(t){
+      return t.height === target.height && (!active || t.language === active.language);
+    }).sort(function(a,b){return b.bandwidth-a.bandwidth;});
+    shakaPlayer.configure({abr:{enabled:false}});
+    shakaPlayer.selectVariantTrack(matching[0] || target, true);
+  }
   currentQ=q; qlbl.textContent=q;
-  loadStream(qStreams[q],[]);
 }
 
 /* ============================================================
@@ -693,17 +729,16 @@ async function tryShaka(url){
   shakaPlayer=new shaka.Player();
   await shakaPlayer.attach(vid);
   shakaPlayer.configure({streaming:{bufferingGoal:10,rebufferingGoal:2,safeSeekOffset:5,lowLatencyMode:true}});
-  shakaPlayer.getNetworkingEngine().registerRequestFilter(function(t,req){req.allowCrossSiteCredentials=true;});
   await shakaPlayer.load(url);
 }
 
 async function loadStream(url,fallbacks){
   hasError=false;
-  shaka.polyfill.installAll();
+  if(window.shaka) shaka.polyfill.installAll();
   var all=[url].concat((fallbacks||[]).filter(function(u){return u&&u!==url;}));
   var lastErr=null;
 
-  if(shaka.Player.isBrowserSupported()){
+  if(window.shaka && shaka.Player.isBrowserSupported()){
     for(var i=0;i<all.length;i++){
       if(!all[i]) continue;
       try{await tryShaka(all[i]);lastErr=null;break;}
@@ -720,76 +755,18 @@ async function loadStream(url,fallbacks){
   }
   if(lastErr){showErr('Playback Error',lastErr,false);return;}
 
+  refreshQuality();
+  if(shakaPlayer){
+    isLive=shakaPlayer.isLive();
+    livepill.style.display=isLive?'':'none';
+  }
+  var onP=function(){vid.removeEventListener('playing',onP);hideOverlay();};
+  vid.addEventListener('playing',onP);
   vid.muted=true;
   await vid.play().catch(function(){});
   syncVol();
-
-  var onP=function(){vid.removeEventListener('playing',onP);hideOverlay();};
-  vid.addEventListener('playing',onP);
+  if(!vid.paused) hideOverlay();
   setTimeout(function(){if(!hasError) hideOverlay();},9000);
-}
-
-/* ============================================================
-   JSON FETCH
-   ============================================================ */
-function fetchJSON(url){
-  return new Promise(function(res,rej){
-    var x=new XMLHttpRequest();
-    x.open('GET',url,true);
-    x.timeout=12000;
-    x.onreadystatechange=function(){
-      if(x.readyState!==4) return;
-      if(x.status>=200&&x.status<300){try{res(JSON.parse(x.responseText));}catch(e){rej(new Error('JSON parse error'));}}
-      else rej(new Error('HTTP '+x.status));
-    };
-    x.onerror=function(){rej(new Error('Network error'));};
-    x.ontimeout=function(){rej(new Error('Timeout'));};
-    x.send();
-  });
-}
-
-/* ============================================================
-   RESOLVE MATCH
-   ============================================================ */
-function resolve(data){
-  var list = (data && Array.isArray(data.matches)) ? data.matches : [];
-  if(!list.length) throw new Error('No matches in JSON');
-
-  var m = null;
-  for(var i=0;i<list.length;i++){
-    if(String(list[i].match_id) === String(matchId)){
-      m = list[i];
-      break;
-    }
-  }
-  if(!m) throw new Error('Match "'+matchId+'" not found ('+list.length+' total)');
-
-  if(m.status !== 'LIVE'){
-    throw new Error('Match is not live yet. Status: ' + m.status);
-  }
-
-  var url = m.adfree_url || m.dai_url;
-  if(!url) throw new Error('No stream URL available for this match');
-
-  var streams = {};
-  if(url.indexOf('1080p') !== -1){
-    streams['1080p'] = url;
-    streams['720p']  = url.replace('1080p','720p');
-    streams['540p']  = url.replace('1080p','540p');
-    streams['480p']  = url.replace('1080p','480p');
-    streams['360p']  = url.replace('1080p','360p');
-    streams['240p']  = url.replace('1080p','240p');
-  } else if(url.indexOf('720p') !== -1){
-    streams['720p']  = url;
-    streams['540p']  = url.replace('720p','540p');
-    streams['480p']  = url.replace('720p','480p');
-    streams['360p']  = url.replace('720p','360p');
-    streams['240p']  = url.replace('720p','240p');
-  } else {
-    streams['1080p'] = url;
-  }
-
-  return {type:'multi', streams:streams, match:m};
 }
 
 /* ============================================================
@@ -797,31 +774,14 @@ function resolve(data){
    ============================================================ */
 (function start(){
   showLoad();
-  if(!matchId){showErr('Missing match ID','URL: ?id=MATCH_ID (e.g., ?id=4249273_ENG)',false);return;}
-
-  fetchJSON(JSON_URL).then(function(data){
-    var r;
-    try{r=resolve(data);}
-    catch(e){showErr('Stream Unavailable',e.message,true);retryTimer=setTimeout(start,8000);return;}
-
-    if(r.type==='multi'){
-      qStreams=r.streams;
-      var url = r.streams['1080p'] || r.streams['720p'] || r.streams['540p'] || r.streams['480p'] || r.streams['360p'] || r.streams['240p'];
-      if(!url){showErr('No stream URL','All quality URLs empty for this match',true);return;}
-      currentQ = r.streams['1080p'] ? '1080p' : (r.streams['720p'] ? '720p' : '540p');
-      qlbl.textContent=currentQ;
-      bq.style.display='';
-
-      if(r.match && r.match.match_name){
-        document.title = r.match.match_name + ' · The Cricsters';
-      }
-
-      loadStream(url,[]);
-    } else {
-      bq.style.display='none';
-      loadStream(r.url,[]);
-    }
-  }).catch(function(e){showErr('Could not load data',e.message,true);retryTimer=setTimeout(start,8000);});
+  if(!streamUrl){
+    showErr('Missing or invalid stream URL',
+      'Use ?url= followed by an encoded HTTP(S) HLS stream URL.',false);
+    return;
+  }
+  loadStream(streamUrl,[]).catch(function(){
+    showErr('Playback Error','Unable to load the supplied stream.',false);
+  });
 })();
 })();
 </script>
